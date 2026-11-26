@@ -45,6 +45,7 @@ import yaml
 HOME = Path(os.environ.get("AGENTIC_REVIEWER_HOME", Path.home() / ".agentic-reviewer"))
 STATE = HOME / "state.json"
 EVENTS = HOME / "events.jsonl"  # one line per PR status change; the reviewer session shows them as a panel
+DECISIONS = HOME / "decisions"  # one file per suggestion accepted or rejected in the PR panel (or the CLI)
 LOG = HOME / "logs" / "listener.log"
 PLUGIN = Path(__file__).resolve().parent.parent
 SLACK_STATUS = PLUGIN / "skills" / "review" / "scripts" / "slack-status.sh"
@@ -60,6 +61,9 @@ PERMALINK = re.compile(r"/archives/([A-Z0-9]+)/p(\d{10})(\d{6})")
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)"
 CATCH_UP_EVERY = 600
 REAP_EVERY = 120
+SUGGEST_EVERY = 300
+SUGGEST_BACKLOG_DAYS = 7  # the first look at an account suggests only the PRs opened in the last 7 days
+DECISIONS_EVERY = 5
 RELAUNCH_AFTER = 24 * 3600
 SLOT_MAX_AGE = 26 * 3600  # a loop waits at most 24h without activity, then stops; its slot is freed after this
 KINDS = {"review_request", "deploy_approval", "notification", "other"}
@@ -86,6 +90,10 @@ class Config:
         self.trigger_reactions = set(slack.get("trigger_reactions") or ["eyes"])
         self.notify_dm = bool(slack.get("notify_dm", False))
         self.allowed_orgs = {o.lower() for o in gh.get("allowed_orgs") or []}
+        # Accounts whose open PRs by other people show up in the panel as suggestions: never reviewed until you
+        # accept one there. Blocked repositories are neither reviewed nor suggested, and never reach the inbox.
+        self.suggest_owners = {o.lower() for o in gh.get("suggest_owners") or []}
+        self.blocked_repos = {r.lower() for r in gh.get("blocked_repos") or []}
         self.review_requests = bool(gh.get("review_requests", True))
         self.clones_dir = expand(gh.get("clones_dir"))
         self.model = review.get("model", "claude-opus-5-5")
@@ -229,6 +237,10 @@ def load_state() -> dict:
     st.setdefault("queue", [])           # reviews waiting for a free session slot
     st.setdefault("tracked", {})         # "owner/repo#n" -> last status shown on the panel, until merged/closed
     st.setdefault("held", {})            # "owner/repo#n" -> a quiet PR whose session was closed to free its slot
+    st.setdefault("suggested", {})       # "owner/repo#n" -> a PR in a suggest_owners account, waiting for your call
+    st.setdefault("dismissed", [])       # suggestions you rejected: never suggested again
+    st.setdefault("suggest_seen", [])    # PRs of suggest_owners already looked at (suggested or left out as old)
+    st.setdefault("suggest_baseline", [])  # suggest_owners whose old backlog was skipped on the first look
     return st
 
 
@@ -529,10 +541,16 @@ def launch(url: str, owner: str, repo: str, number: str, mode: str, channel: str
 
 
 def consider(url: str, owner: str, repo: str, number: str, *, message: str, channel: str, ts: str,
-             explicit: bool, origin: str, user: str = "") -> bool:
-    """Decide and act on one PR. Returns False when it should be retried later (GitHub unreachable)."""
+             explicit: bool, origin: str, user: str = "", confirmed: bool = False) -> bool:
+    """Decide and act on one PR. Returns False when it should be retried later (GitHub unreachable).
+    `confirmed`: you accepted it as a suggestion in the panel, so the allowed-orgs gate does not apply."""
     key = f"{owner}/{repo}#{number}".lower()
-    if owner.lower() not in CFG.allowed_orgs:
+    if f"{owner}/{repo}".lower() in CFG.blocked_repos:
+        log(f"skip {url} ({origin}): blocked repository")
+        return True
+    if owner.lower() not in CFG.allowed_orgs and not confirmed:
+        if owner.lower() in CFG.suggest_owners:
+            return suggest_pr(url, owner, repo, number, origin, message_fields(channel, ts, user, message))
         inbox(f"PR outside the allowed orgs: {url}",
               f"From {origin}. Not reviewed automatically. To review it: `/agentic-reviewer:review {url}`")
         return True
@@ -557,6 +575,143 @@ def consider(url: str, owner: str, repo: str, number: str, *, message: str, chan
 
 
 _reserved: set[str] = set()
+
+
+# --- suggestions: PRs in your own accounts, reviewed only once you accept them in the panel -------
+
+def add_suggestion(key: str, url: str, title: str, author: str, origin: str, msg: dict | None = None) -> None:
+    with _lock:
+        st = load_state()
+        if key in st["suggested"] or key in st["terminals"]:
+            return
+        st["suggested"][key] = {"url": url, "title": title, "author": author, "origin": origin,
+                                "since": time.time(), **(msg or {})}
+        save_state(st)
+    log(f"suggested {url} by {author} ({origin})")
+    event(key, "suggested", title=title, origin=origin, note=author, **(msg or {}))
+
+
+def suggest_pr(url: str, owner: str, repo: str, number: str, origin: str, msg: dict) -> bool:
+    """A PR from a suggest_owners account handed over on Slack or GitHub: suggest it instead of reviewing it.
+    Handing it over again brings back a suggestion you had rejected."""
+    out = run([which("gh"), "pr", "view", number, "--repo", f"{owner}/{repo}", "--json", "state,author,title"],
+              check=False)
+    if out.returncode != 0:
+        log(f"could not read {url}: {out.stderr.strip()[:200]}")
+        return False
+    pr = json.loads(out.stdout)
+    author = (pr.get("author") or {}).get("login", "")
+    if author.lower() == ME["gh"].lower() or pr.get("state") != "OPEN":
+        log(f"skip {url} ({origin}): {'you authored it' if pr.get('state') == 'OPEN' else pr.get('state')}")
+        return True
+    key = f"{owner}/{repo}#{number}".lower()
+    with _lock:
+        st = load_state()
+        if key in st["dismissed"]:
+            st["dismissed"].remove(key)
+            save_state(st)
+    add_suggestion(key, url, pr.get("title") or "", author, origin, msg)
+    return True
+
+
+def poll_suggestions() -> None:
+    """Open PRs by other people in the suggest_owners accounts. Each new one becomes a suggestion once; the first
+    look at an account leaves out its backlog (PRs opened more than SUGGEST_BACKLOG_DAYS ago). A suggestion whose
+    PR was merged or closed leaves the panel."""
+    me = ME["gh"].lower()
+    for owner in sorted(CFG.suggest_owners):
+        out = run([which("gh"), "search", "prs", "--owner", owner, "--state", "open", "--limit", "200",
+                   "--sort", "created", "--json", "number,title,url,repository,author,createdAt"], check=False)
+        if out.returncode != 0:
+            log(f"suggestions: could not list the open PRs of {owner}: {out.stderr.strip()[:200]}")
+            continue
+        open_keys = set()
+        first = owner not in load_state()["suggest_baseline"]
+        cutoff = datetime.now(timezone.utc) - timedelta(days=SUGGEST_BACKLOG_DAYS)
+        for pr in json.loads(out.stdout or "[]"):
+            name = (pr.get("repository") or {}).get("nameWithOwner", "")
+            key = f"{name}#{pr['number']}".lower()
+            open_keys.add(key)
+            author = (pr.get("author") or {}).get("login", "")
+            if not name or author.lower() == me or name.lower() in CFG.blocked_repos:
+                continue
+            st = load_state()
+            if key in st["suggest_seen"]:
+                continue
+            with _lock:
+                st = load_state()
+                st["suggest_seen"] = (st["suggest_seen"] + [key])[-5000:]
+                save_state(st)
+            old = first and datetime.fromisoformat(pr["createdAt"].replace("Z", "+00:00")) < cutoff
+            if old or key in st["dismissed"] or key in st["suggested"] or key in st["terminals"] \
+                    or key in st["tracked"] or key in st["held"] \
+                    or any(f"{q['owner']}/{q['repo']}#{q['number']}".lower() == key for q in st["queue"]):
+                continue
+            add_suggestion(key, pr["url"], pr.get("title") or "", author, "new PR in your repository")
+        if first:
+            with _lock:
+                st = load_state()
+                st["suggest_baseline"].append(owner)
+                save_state(st)
+            log(f"suggestions: first look at {owner}, PRs opened before {cutoff:%Y-%m-%d} left out")
+        with _lock:
+            st = load_state()
+            gone = [k for k in st["suggested"] if k.split("/", 1)[0] == owner and k not in open_keys]
+            for k in gone:
+                st["suggested"].pop(k)
+            save_state(st)
+        for k in gone:
+            event(k, "dismissed", note="PR merged or closed")
+
+
+def decide(action: str, ref: str) -> None:
+    """Queue a decision on a suggestion for the running listener (the panel writes the same file)."""
+    m = PR_URL.search(ref) or re.fullmatch(r"([\w.-]+)/([\w.-]+)#(\d+)", ref.strip())
+    if not m:
+        raise SystemExit(f"not a PR link or owner/repo#number: {ref}")
+    DECISIONS.mkdir(parents=True, exist_ok=True)
+    key = f"{m[1]}/{m[2]}#{m[3]}".lower()
+    (DECISIONS / f"{time.time_ns()}.json").write_text(json.dumps({"action": action, "key": key}))
+    print(f"{action} {key}: queued for the listener")
+
+
+def apply_decisions() -> None:
+    """Act on what you decided in the panel: `accept` reviews the suggestion now (it skips the allowed-orgs gate,
+    since you chose it); `reject` drops it, and it is never suggested again. `reject` on any other PR just takes it
+    off the panel."""
+    if not DECISIONS.exists():
+        return
+    for f in sorted(DECISIONS.glob("*.json")):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            d = {}
+        f.unlink(missing_ok=True)
+        key, action = str(d.get("key") or "").lower(), d.get("action")
+        if "#" not in key or "/" not in key or action not in ("accept", "reject"):
+            continue
+        with _lock:
+            st = load_state()
+            s = st["suggested"].pop(key, None)
+            if action == "reject":
+                if key not in st["dismissed"]:
+                    st["dismissed"] = (st["dismissed"] + [key])[-1000:]
+                st["tracked"].pop(key, None)
+                st["held"].pop(key, None)
+            save_state(st)
+        owner_repo, number = key.rsplit("#", 1)
+        owner, repo = owner_repo.split("/", 1)
+        if action == "reject":
+            log(f"suggestion rejected: {key}")
+            event(key, "dismissed", note="rejected in the panel")
+            continue
+        s = s or {}
+        url = s.get("url") or f"https://github.com/{owner_repo}/pull/{number}"
+        m = PR_URL.search(url)
+        log(f"suggestion accepted: {url}")
+        consider(url, m[1], m[2], m[3], message=s.get("message") or "(suggestion accepted in the PR panel)",
+                 channel=s.get("channel", ""), ts=s.get("ts", ""), explicit=True, origin="suggestion accepted",
+                 user="", confirmed=True)
 
 
 def _consider(url, owner, repo, number, key, *, message, channel, ts, explicit, origin, user="") -> bool:
@@ -1044,7 +1199,9 @@ async def listen() -> None:
     log(f"watching: DMs, mentions, :{'/'.join(sorted(CFG.trigger_reactions))}: reactions"
         + (f", channels {sorted(watched)}" if watched else "")
         + (", GitHub review requests" if CFG.review_requests else "")
-        + f"; orgs {sorted(CFG.allowed_orgs)}")
+        + f"; orgs {sorted(CFG.allowed_orgs)}"
+        + (f"; suggestions from {sorted(CFG.suggest_owners)}" if CFG.suggest_owners else "")
+        + (f"; blocked {sorted(CFG.blocked_repos)}" if CFG.blocked_repos else ""))
     while True:
         try:
             token, cookie = slack_credentials()
@@ -1061,6 +1218,13 @@ async def listen() -> None:
                          asyncio.create_task(every(REAP_EVERY, reap))]
                 if CFG.review_requests:
                     tasks.append(asyncio.create_task(every(REAP_EVERY, poll_github)))
+                tasks.append(asyncio.create_task(every(DECISIONS_EVERY, apply_decisions)))
+                if CFG.suggest_owners:
+                    try:
+                        await asyncio.to_thread(poll_suggestions)
+                    except Exception as exc:  # noqa: BLE001 — never drop the Slack connection over it
+                        log(f"poll_suggestions failed: {exc}")
+                    tasks.append(asyncio.create_task(every(SUGGEST_EVERY, poll_suggestions)))
                 try:
                     async for raw in ws:
                         ev = json.loads(raw)
@@ -1109,10 +1273,14 @@ def single_instance():
 def main() -> int:
     global CFG
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["run", "once", "open", "triage"])
+    ap.add_argument("command", choices=["run", "once", "open", "triage", "accept", "reject"])
     ap.add_argument("links", nargs="*")
     ap.add_argument("--config", default="reviewer.yaml")
     a = ap.parse_args()
+    if a.command in ("accept", "reject"):  # needs no config: the running listener picks the decision up
+        for link in a.links:
+            decide(a.command, link)
+        return 0
     CFG = Config(Path(a.config).expanduser().resolve())
     ME["gh"] = gh("api", "user", "-q", ".login").strip()
     if a.command in ("open", "triage", "once"):

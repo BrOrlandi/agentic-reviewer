@@ -18,6 +18,7 @@ LABEL = {
     "queued": "⏸ queued", "reviewing": "⏳ reviewing", "changes": "🔄 findings posted (waiting for the author)",
     "approved": "✅ approved", "merged": "🟣 merged", "closed": "⚫ closed", "ignored": "⏭ not a review request",
     "skipped": "⏭ skipped", "failed": "❌ could not open",
+    "suggested": "💡 suggested (accept to review)", "dismissed": "🚫 dismissed",
 }
 DONE = {"merged", "closed", "ignored", "skipped", "failed"}
 
@@ -77,8 +78,8 @@ def main() -> None:
                   f"[{e['repo']}#{e['number']}]({e['url']}){extra}")
         print()
     cutoff = datetime.now().astimezone() - timedelta(hours=a.hours)
-    shown = [e for e in latest.values()
-             if e["status"] not in DONE or datetime.fromisoformat(e["time"]) >= cutoff]
+    shown = [e for e in latest.values() if e["status"] != "dismissed"  # rejected suggestions leave the panel
+             and (e["status"] not in DONE or datetime.fromisoformat(e["time"]) >= cutoff)]
     shown.sort(key=lambda e: (e["status"] in DONE, e.get("time") or ""), reverse=False)
     print("### PRs")
     if not shown:

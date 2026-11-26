@@ -7,6 +7,9 @@ slack:
   notify_dm: false                # also DM yourself when something lands in the inbox
 github:
   allowed_orgs: []                # REQUIRED. Only PRs from these orgs open a review session (fail closed)
+  suggest_owners: []              # accounts (e.g. your own user) whose new PRs by other people show in the panel
+                                  # as suggestions: reviewed only when you accept one there
+  blocked_repos: []               # owner/repo: never reviewed, never suggested, never sent to the inbox
   review_requests: true           # review PRs where you are personally requested (not via a team/CODEOWNERS)
   clones_dir: ~/code              # where your local clones live (<clones_dir>/<repo>), for whole-file reading
 review:

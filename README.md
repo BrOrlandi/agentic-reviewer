@@ -41,9 +41,15 @@ Only `max_sessions` reviews run at once, and a PR that is approved or waiting fo
 
 A PR on hold costs no tokens. Every 30 minutes the listener checks it with plain GitHub calls: a new commit, a human comment or review, or a new review request from the author sends it back to the front of the queue. The new session finds the loop's state file and picks up where the old one stopped. A PR merged or closed while on hold just leaves it. The limits are in `reviewer.yaml` under `review.hold`.
 
+### Suggestions: PRs in your own repositories
+
+Your personal repositories are not in `allowed_orgs`, but you may still want to know when someone opens a PR there. List the account under `github.suggest_owners` and the listener checks it every 5 minutes: each new open PR by someone else shows up in the panel as a suggestion, with its title, author and link. Nothing is reviewed until you press **Review** on it (or run `/reviewer-panel review <n>`); then it goes through the usual triage, queue and review. **Reject** (or `/reviewer-panel reject <n>`) takes it off the panel for good. A suggestion whose PR is merged or closed leaves on its own. The first look at an account skips its backlog: only PRs opened in the last 7 days are suggested. A PR from that account handed over on Slack, or a GitHub review request for it, becomes a suggestion too, instead of landing in the inbox. Repositories under `github.blocked_repos` are never reviewed, never suggested and never reach the inbox.
+
+From the terminal, the same decisions go through the listener: `listener.py accept <PR link>` or `listener.py reject <PR link>`. `reject` on a PR that is not a suggestion just takes it off the panel.
+
 ### The PR panel
 
-The plugin ships a Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview): a pane beside the chat that opens with `/agentic-reviewer:start` (or any time with `/reviewer-panel`) and refreshes every 10 seconds. It splits the PRs into what is being reviewed now, what is pending (approved, or waiting for the author), the queue of reviews waiting for a free session, the PRs on hold with their next check, and what was finished in the last 24 hours. Each card shows who sent the PR on Slack, their message and where they sent it, anyone else who sent the same PR, what the review agent is doing (working or waiting, the round, how many findings are resolved), when the PR last changed on GitHub, and links to the review, the Slack message and the PR. The pane follows `language` in `reviewer.yaml` (English or Portuguese).
+The plugin ships a Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview): a pane beside the chat that opens with `/agentic-reviewer:start` (or any time with `/reviewer-panel`) and refreshes every 10 seconds. It splits the PRs into what is being reviewed now, what is pending (approved, or waiting for the author), the queue of reviews waiting for a free session, the PRs on hold with their next check, suggestions from your own repositories, and what was finished in the last 24 hours. Each card shows who sent the PR on Slack, their message and where they sent it, anyone else who sent the same PR, what the review agent is doing (working or waiting, the round, how many findings are resolved), when the PR last changed on GitHub, and links to the review, the Slack message and the PR. The pane follows `language` in `reviewer.yaml` (English or Portuguese).
 
 <p align="center">
   <img src="docs/panel.png" alt="The PR panel: one review running, two pending, one in the queue and one merged, each with the Slack sender and message" width="460">
@@ -160,6 +166,8 @@ slack:
   trigger_reactions: [eyes]
 github:
   allowed_orgs: [acme]            # required: PRs from other orgs go to the inbox, never auto-reviewed
+  suggest_owners: [your-user]     # new PRs by others in these accounts show as suggestions in the panel
+  blocked_repos: [acme/sandbox]   # never reviewed, suggested or sent to the inbox
   review_requests: true           # only when you are personally requested
   clones_dir: ~/code              # <clones_dir>/<repo>, so the review reads whole files
 review:
@@ -180,7 +188,7 @@ On the first start nothing old is replayed: Slack is read from that moment on, a
 
 ## Safety
 
-- **Allowed orgs only.** Each review session runs Claude Code without permission prompts and reads the PR repository's instruction files. Anyone who can DM you, including external people in Slack Connect, can send a link. So only PRs from `allowed_orgs` open a session; anything else lands in the inbox for you to decide.
+- **Allowed orgs only.** Each review session runs Claude Code without permission prompts and reads the PR repository's instruction files. Anyone who can DM you, including external people in Slack Connect, can send a link. So only PRs from `allowed_orgs` open a session on their own; a PR from a `suggest_owners` account waits in the panel until you accept it, and anything else lands in the inbox for you to decide.
 - **Only the extracted URL** goes into the review session's prompt, never the Slack message text. The triage does read the message, so it runs with no tools, no settings, no MCP servers and no session history, and it can only answer one of four labels.
 - **The agent never** merges, pushes, edits the author's code, uses `REQUEST_CHANGES`, or dismisses someone else's review. It does not approve while a critical or security finding is open, while a check the PR caused is failing, or on a head commit it has not reviewed.
 - **Credentials stay in the keychain.** The Slack session is read at connect time and never written to disk or logs.

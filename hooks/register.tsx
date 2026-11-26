@@ -8,8 +8,8 @@ import type { Mention, PrRow, Snapshot } from '../types'
 
 const PANE = 'agentic-reviewer'
 const TITLE = 'PR reviews'
-const EMPTY: Snapshot = { active: [], done: [], queued: 0, queue: [], sessions: 0, maxSessions: 4, held: [], hold: { approvedAfter: 30, changesAfter: 60, checkEvery: 30 }, listener: false, updatedAt: 0, error: '', language: 'en' }
-const snapshot = atom({ plugin: 'agentic-reviewer', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-2' })
+const EMPTY: Snapshot = { active: [], done: [], suggested: [], queued: 0, queue: [], sessions: 0, maxSessions: 4, held: [], hold: { approvedAfter: 30, changesAfter: 60, checkEvery: 30 }, listener: false, updatedAt: 0, error: '', language: 'en' }
+const snapshot = atom({ plugin: 'agentic-reviewer', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-3' })
 
 const ACTIVE = ['queued', 'reviewing', 'changes', 'approved']
 const FINISHED = ['merged', 'closed', 'ignored', 'skipped', 'failed']
@@ -20,8 +20,17 @@ const TEXT = {
     status: {
       queued: '⏸ queued', reviewing: '⏳ reviewing', changes: '🔄 waiting for the author', approved: '✅ approved',
       merged: '🟣 merged', closed: '⚫ closed', ignored: '⏭ not a review request', skipped: '⏭ skipped',
-      failed: '❌ could not open', held: '💤 on hold',
+      failed: '❌ could not open', held: '💤 on hold', suggested: '💡 suggestion',
     } as Record<string, string>,
+    suggestTitle: '💡 Suggestions (PRs by others in your repositories)',
+    suggestHint: 'Not reviewed until you accept. Rejected ones leave the panel for good. Also: /reviewer-panel review <n> or reject <n>.',
+    by: (author: string) => `opened by ${author}`,
+    accept: '[ Review ]',
+    reject: '[ Reject ]',
+    accepted: (pr: string) => `${pr}: review requested from the listener.`,
+    rejected: (pr: string) => `${pr}: off the panel.`,
+    notFound: (ref: string) => `No suggestion matches "${ref}". Use the PR number or owner/repo#number.`,
+    usage: 'Usage: /reviewer-panel [review <n> | reject <n>]',
     group: 'group chat',
     findings: (done: number, all: number) => `${done}/${all} findings resolved`,
     approvedAt: (sha: string) => `approved at ${sha}`,
@@ -63,8 +72,17 @@ const TEXT = {
     status: {
       queued: '⏸ na fila', reviewing: '⏳ revisando', changes: '🔄 aguardando o autor', approved: '✅ aprovada',
       merged: '🟣 mergeada', closed: '⚫ fechada', ignored: '⏭ não era pedido de review', skipped: '⏭ pulada',
-      failed: '❌ não abriu', held: '💤 em espera',
+      failed: '❌ não abriu', held: '💤 em espera', suggested: '💡 sugestão',
     } as Record<string, string>,
+    suggestTitle: '💡 Sugestões (PRs de outras pessoas nos seus repos)',
+    suggestHint: 'Só entram em review se você aceitar. As rejeitadas saem do painel de vez. Também: /reviewer-panel review <n> ou reject <n>.',
+    by: (author: string) => `aberta por ${author}`,
+    accept: '[ Revisar ]',
+    reject: '[ Rejeitar ]',
+    accepted: (pr: string) => `${pr}: review pedido ao listener.`,
+    rejected: (pr: string) => `${pr}: fora do painel.`,
+    notFound: (ref: string) => `Nenhuma sugestão bate com "${ref}". Use o número da PR ou owner/repo#número.`,
+    usage: 'Uso: /reviewer-panel [review <n> | reject <n>]',
     group: 'grupo',
     findings: (done: number, all: number) => `${done}/${all} findings resolvidos`,
     approvedAt: (sha: string) => `aprovada em ${sha}`,
@@ -310,6 +328,8 @@ async function collect($: any): Promise<Snapshot> {
   for (const [key, e] of Object.entries(latest)) {
     const t: Json = tracked[key] ?? {}
     const status = String(ACTIVE.includes(t.status) ? t.status : e.status)
+    if (status === 'dismissed') continue // a rejected suggestion leaves the panel
+    if (status === 'suggested' && !(state?.suggested ?? {})[key]) continue // accepted, rejected or closed meanwhile
     const handle = handles[key]
     const term = handle ? terminals[handle] : undefined
     const [owner, repoNumber] = key.split('/')
@@ -367,8 +387,9 @@ async function collect($: any): Promise<Snapshot> {
   }
   const byTime = (a: PrRow, b: PrRow) => b.time.localeCompare(a.time)
   const active = rows.filter(r => ACTIVE.includes(r.status)).sort(byTime)
+  const suggested = rows.filter(r => r.status === 'suggested').sort(byTime)
   const done = rows
-    .filter(r => !ACTIVE.includes(r.status) && now - Date.parse(r.time) < DAY_MS)
+    .filter(r => !ACTIVE.includes(r.status) && r.status !== 'suggested' && now - Date.parse(r.time) < DAY_MS)
     .sort(byTime)
     .slice(0, 15)
   const queue: string[] = ((state?.queue ?? []) as Json[]).map(q => `${q.owner}/${q.repo}#${q.number}`.toLowerCase())
@@ -381,7 +402,29 @@ async function collect($: any): Promise<Snapshot> {
   const held = Object.entries((state?.held ?? {}) as Json).map(([key, v]: [string, Json]) => ({
     key, since: Number(v.since ?? 0) * 1000, checked: Number(v.checked ?? 0) * 1000, reason: String(v.reason ?? ''),
   }))
-  return { active, done, queued: queue.length, queue, sessions: Object.keys(handles).length, maxSessions, held, hold, listener, updatedAt: now, error: '', language }
+  return { active, done, suggested, queued: queue.length, queue, sessions: Object.keys(handles).length, maxSessions, held, hold, listener, updatedAt: now, error: '', language }
+}
+
+// Accepting or rejecting a suggestion: one file the listener picks up within seconds (listener.py apply_decisions).
+async function decide($: any, action: 'accept' | 'reject', key: string) {
+  const now = await $.clock.now()
+  await $.fs.write(`${home}/decisions/${now}-${Math.random().toString(36).slice(2, 8)}.json`, JSON.stringify({ action, key }))
+  await update($, snapshot, s => ({ ...(s ?? EMPTY), suggested: (s?.suggested ?? []).filter(r => r.key !== key) }))
+  const L = TEXT[language]
+  const name = key.split('/')[1] ?? key
+  await $.ui.toast(action === 'accept' ? L.accepted(name) : L.rejected(name))
+}
+
+// `/reviewer-panel review 17`, `reject owner/repo#17`: the number alone when one suggestion has it.
+function findSuggestion(snap: Snapshot, ref: string): PrRow | undefined {
+  const r = ref.trim().toLowerCase().replace(/^#/, '')
+  const url = r.match(/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/)
+  const key = url ? `${url[1]}/${url[2]}#${url[3]}` : r
+  const all = snap.suggested ?? []
+  const exact = all.find(s => s.key === key)
+  if (exact) return exact
+  const byNumber = all.filter(s => String(s.number) === key || s.key.endsWith(`/${key}`))
+  return byNumber.length === 1 ? byNumber[0] : undefined
 }
 
 async function tick($: any) {
@@ -418,9 +461,20 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'reviewer-panel' }, async $ => {
-    await show($)
-    return { text: TEXT[language].opened }
+  on('command.run', { command: 'reviewer-panel' }, async ($, e) => {
+    const [verb, ...rest] = (e.args ?? '').trim().split(/\s+/).filter(Boolean)
+    if (!verb) {
+      await show($)
+      return { text: TEXT[language].opened }
+    }
+    await tick($)
+    const L = TEXT[language]
+    const action = ({ review: 'accept', accept: 'accept', revisar: 'accept', reject: 'reject', rejeitar: 'reject' } as Record<string, 'accept' | 'reject'>)[verb.toLowerCase()]
+    if (!action || !rest.length) return { text: L.usage }
+    const found = findSuggestion((await read($, snapshot)) ?? EMPTY, rest.join(' '))
+    if (!found) return { text: L.notFound(rest.join(' ')) }
+    await decide($, action, found.key)
+    return { text: action === 'accept' ? L.accepted(found.key) : L.rejected(found.key) }
   })
 
   // Starting the listener opens the pane in that session; review sessions never open it.
@@ -430,7 +484,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e)) // the pane failing to open never blocks the prompt
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Link } = $.ui.resolve(e)
+    const { Box, Text, Link, Button } = $.ui.resolve(e)
     startPolling($) // a reload while the pane is open starts the timer again
     const snap = (await read($, snapshot)) ?? EMPTY
     const L = TEXT[snap.language] ?? TEXT.en
@@ -539,6 +593,30 @@ export const register: Register = on => {
       </Box>
     )
 
+    const suggestion = (r: PrRow) => (
+      <Box flexDirection="column" borderStyle="round" borderColor="magenta" paddingX={1} marginBottom={1}>
+        <Box flexDirection="row">
+          <Text bold color="magenta">{L.status.suggested}</Text>
+          <Text bold>  {r.repo.split('/')[1]}#{r.number}</Text>
+          <Text dimColor>  {(r.time || '').slice(11, 16)}</Text>
+        </Box>
+        <Text>{cut(r.title, inner)}</Text>
+        <Text dimColor>{r.note ? L.by(r.note) : ''}{r.sender ? `${r.note ? ' · ' : ''}${r.sender}${r.place ? L.in(r.place) : ''}` : ''}</Text>
+        {r.message ? quote(r.message, inner * 2) : null}
+        <Box flexDirection="column" marginTop={1}>
+          <Text dimColor>{rule('┄', inner)}</Text>
+          <Box flexDirection="row">
+            <Button key={`accept:${r.key}`} label={L.accept} onPress={() => decide($, 'accept', r.key)} />
+            <Text>  </Text>
+            <Button key={`reject:${r.key}`} label={L.reject} onPress={() => decide($, 'reject', r.key)} />
+            <Text>  </Text>
+            <Link href={r.url} label={L.pr} />
+          </Box>
+        </Box>
+      </Box>
+    )
+    const suggestions = snap.suggested ?? []
+
     const reviewing = snap.active.filter(r => r.status === 'reviewing')
     const order = snap.queue ?? []
     const rank = (r: PrRow) => {
@@ -587,6 +665,16 @@ export const register: Register = on => {
             </Box>
             <Text dimColor>{L.holdHint(hc.approvedAfter, hc.changesAfter, hc.checkEvery)}</Text>
             {holdRows.map(r => card(r, true, '', nextCheck(r.key)))}
+          </Box>
+        ) : null}
+        {suggestions.length ? (
+          <Box flexDirection="column">
+            <Box marginTop={1}>
+              <Text bold>{L.suggestTitle} ({suggestions.length}) </Text>
+              <Text dimColor>{rule('─', width - L.suggestTitle.length - 6)}</Text>
+            </Box>
+            <Text dimColor>{L.suggestHint}</Text>
+            {suggestions.map(suggestion)}
           </Box>
         ) : null}
         {section(L.done, snap.done, L.noneDone, false)}

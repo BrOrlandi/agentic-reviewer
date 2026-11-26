@@ -25,6 +25,7 @@ export type PrRow = {
 export type Snapshot = {
   active: PrRow[]
   done: PrRow[]
+  suggested: PrRow[]
   queued: number
   queue: string[]
   sessions: number

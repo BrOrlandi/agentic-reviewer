@@ -45,6 +45,8 @@ A PR on hold costs no tokens. Every 30 minutes the listener checks it with plain
 
 Your personal repositories are not in `allowed_orgs`, but you may still want to know when someone opens a PR there. List the account under `github.suggest_owners` and the listener checks it every 5 minutes: each new open PR by someone else shows up in the panel as a suggestion, with its title, author and link. Nothing is reviewed until you press **Review** on it (or run `/reviewer-panel review <n>`); then it goes through the usual triage, queue and review. **Reject** (or `/reviewer-panel reject <n>`) takes it off the panel for good. A suggestion whose PR is merged or closed leaves on its own. The first look at an account skips its backlog: only PRs opened in the last 7 days are suggested. A PR from that account handed over on Slack, or a GitHub review request for it, becomes a suggestion too, instead of landing in the inbox. Repositories under `github.blocked_repos` are never reviewed, never suggested and never reach the inbox.
 
+A repository that already has its own review pipeline goes under `github.notify_repos`: the listener opens no review there. When someone asks you for one (a DM, a mention or a personal GitHub review request), the Orca bot named in `orca.notify_bot` tells you, once a day per PR; with no bot set, the request lands in the inbox. Your own trigger reaction or `/agentic-reviewer:open` still starts a review.
+
 From the terminal, the same decisions go through the listener: `listener.py accept <PR link>` or `listener.py reject <PR link>`. `reject` on a PR that is not a suggestion just takes it off the panel.
 
 ### The PR panel
@@ -168,6 +170,7 @@ github:
   allowed_orgs: [acme]            # required: PRs from other orgs go to the inbox, never auto-reviewed
   suggest_owners: [your-user]     # new PRs by others in these accounts show as suggestions in the panel
   blocked_repos: [acme/sandbox]   # never reviewed, suggested or sent to the inbox
+  notify_repos: [acme/api]        # own review pipeline: no review, the Orca bot tells you when you are asked
   review_requests: true           # only when you are personally requested
   clones_dir: ~/code              # <clones_dir>/<repo>, so the review reads whole files
 review:

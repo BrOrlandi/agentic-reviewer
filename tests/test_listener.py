@@ -132,6 +132,20 @@ class Listener(unittest.TestCase):
             self.assertIn(why, out.getvalue())
         self.assertEqual(self.orca_calls, [])
 
+    def test_follow_command_takes_a_suggest_owners_pr_only_once_reviewed(self):
+        L.CFG.suggest_owners = {"me"}
+        url = "https://github.com/me/side/pull/3"
+        with redirect_stdout(io.StringIO()) as out:
+            code = L.follow_command([url], "", dry_run=False)
+        self.assertEqual(code, 2)
+        self.assertIn("has not been reviewed yet", out.getvalue())
+        self.assertEqual(self.orca_calls, [])
+        (self.home / "loops" / "me-side-3.json").write_text(json.dumps({"reviewed_sha": "a", "mode": "review"}))
+        with redirect_stdout(io.StringIO()) as out:
+            code = L.follow_command([url], "", dry_run=True)
+        self.assertEqual(code, 0)
+        self.assertIn(f"/agentic-reviewer:follow {url} mode=review", out.getvalue())
+
     def test_a_pr_followed_elsewhere_is_not_opened_again(self):
         other = foreign_process()
         calls = []

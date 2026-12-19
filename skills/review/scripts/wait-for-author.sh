@@ -16,6 +16,10 @@
 #   ACTIVITY:<kinds>   comma-separated: push, comment, reaction, rerequest (a new request only)
 #   CLOSED:<state>     MERGED or CLOSED
 #   TIMEOUT            MAX_WAIT reached with no activity (exit 1)
+#   BUSY:<pid>         another session already follows this PR (exit 3)
+#
+# It takes the follower lock ~/.agentic-reviewer/loops/<owner>-<repo>-<pr>.follow.pid (override the folder with
+# AGENTIC_REVIEWER_HOME), so two sessions never follow the same PR.
 
 set -uo pipefail
 
@@ -28,6 +32,31 @@ MAX_WAIT="${MAX_WAIT:-86400}"
 INTERVAL="${INTERVAL:-60}"
 QUIET="${QUIET:-180}"
 API="repos/$OWNER/$REPO"
+
+# The follower lock names the Claude Code session that follows the PR (CLAUDE_PID), so it holds between rounds too,
+# not only while this script waits; `loop-state.py release` drops it when the follow ends, and a dead session's
+# lock is taken over. Run outside Claude Code, the lock names this script and is dropped when it exits.
+LOCK="${AGENTIC_REVIEWER_HOME:-$HOME/.agentic-reviewer}/loops/$OWNER-$REPO-$PR.follow.pid"
+OWNER_PID="${CLAUDE_PID:-$$}"
+mkdir -p "$(dirname "$LOCK")"
+held=$(head -n1 "$LOCK" 2>/dev/null | tr -cd '0-9')
+if [ -n "$held" ] && [ "$held" != "$OWNER_PID" ] && kill -0 "$held" 2>/dev/null; then
+  echo "BUSY:$held"
+  exit 3
+fi
+if [ "$held" != "$OWNER_PID" ]; then
+  # Take it atomically (noclobber) after dropping a stale one: losing the race means another follower.
+  rm -f "$LOCK"
+  if ! (set -C; echo "$OWNER_PID" > "$LOCK") 2>/dev/null; then
+    echo "BUSY:$(head -n1 "$LOCK" 2>/dev/null)"
+    exit 3
+  fi
+fi
+if [ -z "${CLAUDE_PID:-}" ]; then
+  release() { [ "$(head -n1 "$LOCK" 2>/dev/null)" = "$$" ] && rm -f "$LOCK"; }
+  trap release EXIT
+fi
+trap 'exit 130' INT TERM
 
 # Sum the numbers printed one per line (gh --paginate prints one result per page).
 sum() { awk '{ s += $1 } END { print s + 0 }'; }

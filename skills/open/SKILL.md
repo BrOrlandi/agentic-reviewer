@@ -14,5 +14,7 @@ uv run --quiet --script "${CLAUDE_PLUGIN_ROOT}/listener/listener.py" open --conf
 ```
 
 It treats each message as an explicit request: same org and skip rules as the listener, the triage only picks
-between a code review and a deploy checklist, ⏳ goes on the message, and the review opens in its own Orca terminal.
+between a code review and a deploy checklist, ⏳ goes on the message, and the review opens in its own Orca terminal
+(`/agentic-reviewer:follow <PR> review-first`, the same session the listener opens). To review a PR once without
+following it, use `/agentic-reviewer:review <PR URL>` instead.
 Report each line it prints (opened, or skipped and why).

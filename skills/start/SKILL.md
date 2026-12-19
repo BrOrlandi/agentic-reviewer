@@ -1,6 +1,6 @@
 ---
 name: start
-description: Start the agentic-reviewer listener in the background of this Claude Code session, so every PR sent to you on Slack (DM, mention, watched channel, your 👀 reaction) or requested from you on GitHub opens its own review session in Orca. Runs while this session is open. Use when the user says start the reviewer, start listening, turn on reviews, or runs /agentic-reviewer:start.
+description: Start the agentic-reviewer listener in the background of this Claude Code session, so every PR sent to you on Slack (DM, mention, watched channel, your 👀 reaction) or requested from you on GitHub opens its own review session in Orca (/agentic-reviewer:follow with review-first). Runs while this session is open; /agentic-reviewer:stop ends it. Reviewing or following a single PR (/agentic-reviewer:review, /agentic-reviewer:follow) does not need it. Use when the user says start the reviewer, start listening, turn on reviews, or runs /agentic-reviewer:start.
 disable-model-invocation: true
 argument-hint: "[path to reviewer.yaml]"
 ---
@@ -35,7 +35,8 @@ argument-hint: "[path to reviewer.yaml]"
    new events and the whole panel as soon as something changes; it keeps its own cursor, so relaunching it is the
    same command.
 6. Tell the user in a few lines: what it watches (the first log line says it), that each PR opens an Orca terminal
-   titled `PR <repo>#<n>` which closes itself when the PR is merged or closed, that the log is
+   titled `PR <repo>#<n>` running `/agentic-reviewer:follow <PR> review-first` (review, then follow), which closes
+   itself when the PR is merged or closed, that the log is
    `~/.agentic-reviewer/logs/listener.log`, and that **closing this session stops the listener**.
 
 ## When the panel wait ends
@@ -48,7 +49,7 @@ keeping every link, as:
 - then the **PR table**: status, PR number linked to the PR, repository, title, the review or approval link, and the
   Slack message link (or "GitHub request" when it came from GitHub).
 
-Findings are posted as a `COMMENT` review (the review loop never uses `REQUEST_CHANGES`): call that state "findings
+Findings are posted as a `COMMENT` review (reviews never use `REQUEST_CHANGES`): call that state "findings
 posted, waiting for the author", not "changes requested". Then launch the wait again. Do not add commentary between
 events.
 

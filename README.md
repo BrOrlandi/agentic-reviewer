@@ -18,6 +18,59 @@ You stay the reviewer: reviews and approvals go out under your own GitHub and Sl
   <sub>▶ <a href="https://www.youtube.com/watch?v=p950JfvPfKk">Watch the 1:44 explainer on YouTube</a></sub>
 </p>
 
+## Three ways to use it
+
+| Flow | Command | What it does | Needs the listener? |
+| --- | --- | --- | --- |
+| **Review one PR** | `/agentic-reviewer:review <PR>` | one round on that PR (or a re-review of what changed since the last one), posts one review or approves, saves the state, and ends | no |
+| **Follow one PR** | `/agentic-reviewer:follow <PR>` | optional, after a review: waits for comments, replies and new commits, checks whether each finding was resolved, approves, and keeps the approval honest | no |
+| **Listen globally** | `/agentic-reviewer:start` · `/agentic-reviewer:stop` | finds PRs handed to you on Slack and GitHub and opens a session for each, running `follow … review-first` | it *is* the listener |
+
+All three share one procedure, [`reference/review-core.md`](reference/review-core.md): the order of the rules
+(repository files, learnings, org and personal criteria), the review method, approval conditions, learning from
+feedback and the deploy checklist. They also share the state of each PR in
+`~/.agentic-reviewer/loops/<owner>-<repo>-<N>.json`, so a PR is never reviewed from scratch twice: `follow` picks up
+the review that `review` left, a second `review` on the same head posts nothing new, and a head that moved gets a
+re-review of the new commits. A session that follows a PR holds `loops/<owner>-<repo>-<N>.follow.pid`; while it is
+alive, `review`, another `follow` and the listener leave that PR alone.
+
+### Commands for a bot (Birdie Bot, Orca bot, scripts)
+
+Run from the reviewer folder (where `reviewer.yaml` lives). Replace `<PR>` with the PR URL.
+
+```bash
+# 1. Review one PR once, headless. Ends when the round is posted; prints the follow command when something is open.
+claude -p --dangerously-skip-permissions "/agentic-reviewer:review <PR> reviewer=$PWD"
+
+#    The same, showing the status on the Slack message that asked for it (⏳ → 🔄 / ✅):
+claude -p --dangerously-skip-permissions "/agentic-reviewer:review <PR> reviewer=$PWD slack=<slack message link>"
+
+# 2. Start or resume following that PR. It needs a session that stays open, so it runs in its own Orca terminal
+#    (it closes itself when the PR is merged or closed). Refuses a PR another session already follows.
+uv run --quiet --script listener/listener.py follow --config reviewer.yaml <PR>
+uv run --quiet --script listener/listener.py follow --config reviewer.yaml <PR> --slack <slack message link>
+uv run --quiet --script listener/listener.py follow --config reviewer.yaml <PR> --dry-run   # print the command only
+
+#    Or, in a Claude Code session that stays open:
+/agentic-reviewer:follow <PR>
+
+#    Where a PR stands (no network): round, open findings, approval, who follows it
+python3 skills/review/scripts/loop-state.py show <owner> <repo> <number>
+
+# 3. The global listener, independent of the two above (in a Claude Code session opened in the reviewer folder):
+/agentic-reviewer:start
+/agentic-reviewer:stop
+```
+
+`listener.py follow` reads `reviewer.yaml` for the Orca worktree, the model, the clones folder and the same org gate
+as the listener (`allowed_orgs` or `suggest_owners`, never `blocked_repos`). It does not connect to Slack, does not
+look for other PRs and does not write the listener's state; its terminal is titled `Follow <repo>#<n>`, so a
+listener restart does not take it over. `review` and `follow` never start the listener.
+
+After updating a clone from before this split, run `/plugin marketplace update agentic-reviewer` so the installed
+plugin has `/agentic-reviewer:follow`: a listener running the old plugin would open sessions with a command it does
+not know.
+
 ## What it looks like
 
 > **#team-reviews** — **Alex**: hey @you, can you take a look? https://github.com/acme/web/pull/42
@@ -69,7 +122,7 @@ flowchart TD
     D -- notification / FYI / merged --> Z
     D -- review request --> E
     D -- deploy approval --> E2[Release checklist]
-    E[⏳ open a Claude Code session<br/>in an Orca terminal] --> F[Load rules<br/>repo REVIEW.md · CLAUDE.md · AGENTS.md · other AI md<br/>+ learnings for the repo · org criteria · CRITERIA.md]
+    E[⏳ open a Claude Code session in an Orca terminal<br/>/agentic-reviewer:follow PR review-first] --> F[Load rules<br/>repo REVIEW.md · CLAUDE.md · AGENTS.md · other AI md<br/>+ learnings for the repo · org criteria · CRITERIA.md]
     F --> G[Review the diff<br/>verify every finding in the code<br/>judge existing bot and human comments]
     G --> H{Findings?}
     H -- yes --> J[Post one review, COMMENT only<br/>🔄 on the Slack message]
@@ -108,7 +161,9 @@ You open Claude Code in your reviewer folder (where `reviewer.yaml` and `CRITERI
 | --- | --- |
 | **Listener** (`listener/`) | A background process of your Claude Code session, started by `/agentic-reviewer:start`. It runs while that session is open and stops with it. It listens to Slack in real time over the websocket of your own browser session (read from `slackcli`'s keychain entry), catches up with Slack search after every reconnect and every 10 minutes, filters by trigger and org, runs the semantic triage, and opens one Orca terminal per PR, up to `max_sessions` at once (the rest wait in a queue). It closes the terminal when the PR leaves `OPEN`. State and logs live in `~/.agentic-reviewer/`. |
 | **Triage** | A cheap model (`claude -p` on Haiku) reads the message, the PR's metadata (title, base and head branches, state, labels, files) and the repository's flow (`REVIEW.md`, `CLAUDE.md`, `AGENTS.md`, `CONTRIBUTING`, release docs), and answers `review_request`, `deploy_approval`, `notification` or `other`. Only the first two open a session. |
-| **`/agentic-reviewer:review`** | The review loop, one session per PR: rules first and taste last, findings verified in the code, one review per round, never `REQUEST_CHANGES`, never merges. It waits for the author in the background, re-reviews, approves, keeps the approval honest on new commits, and drives the Slack reactions. With `mode=deploy` it runs the release checklist instead. |
+| **`/agentic-reviewer:review`** | One round on one PR, then it ends: rules first and taste last, findings verified in the code, one review, never `REQUEST_CHANGES`, never merges. A PR it already reviewed gets a re-review of what changed, not a second first review. It approves when nothing is open and CI is green; it never waits. With `mode=deploy` it runs the release checklist instead. |
+| **`/agentic-reviewer:follow`** | Follows one PR after its review: waits for the author in the background, verifies each fix, answers replies, reviews new commits, approves, keeps the approval honest, and drives the Slack reactions. The listener opens it with `review-first`, so its sessions review and then follow. |
+| **Review core** (`reference/review-core.md`) | The procedure `review` and `follow` share: rules order, review method, approval, learning from feedback, deploy checklist, state file. |
 | **PR panel** (`hooks/`) | The mod behind the pane above. It only reads what the listener and the review sessions already write in `~/.agentic-reviewer/`, plus `orca terminal list`, `gh` for each open PR's last update, and `slackcli` for channel names. It polls only in a session where the pane was opened, so review sessions cost nothing. |
 | **`learnings`** | Goes through the rules review sessions proposed, promotes the ones that keep coming back into the repository (as a PR), and keeps each learnings file under its limit. |
 | **`setup` · `start` · `stop` · `status` · `open`** | `/agentic-reviewer:setup` interviews you once, writes `reviewer.yaml` and `CRITERIA.md`, and checks `slackcli`, `gh`, Orca and `uv`. `start` launches the listener in the background of the current session and turns that conversation into a live panel of every PR it found and reviewed (status, who sent it on Slack and what they wrote, the message's current reaction, PR and Slack links, approval or findings link); `stop` ends it; `status` shows open reviews, the queue, recent decisions and the inbox; `open <slack link>` reviews a message the listener did not pick up. |
@@ -122,7 +177,7 @@ You open Claude Code in your reviewer folder (where `reviewer.yaml` and `CRITERI
 | Watched channel | a PR link is posted in a channel listed in `reviewer.yaml`, whether or not you are mentioned (the triage decides) |
 | Thread ask | someone mentions you in the thread of a message that has a PR link |
 | 👀 reaction | **you** react with :eyes: to any message that has a PR link, in any channel |
-| Manual | `/agentic-reviewer:open <slack message link>` |
+| Manual | `/agentic-reviewer:open <slack message link>` (or, without the listener, `/agentic-reviewer:review <PR>`) |
 | GitHub review request | you are **personally** in the PR's requested reviewers. A request to a team, a group or CODEOWNERS does not count |
 
 Your own messages never trigger a review, and neither do PRs you authored, PRs that are not open, or PRs whose current head you already approved. When the review status goes on the message (⏳ → 🔄 / ✅), your 👀 is removed, so the message only shows the current status.
@@ -192,6 +247,9 @@ On the first start nothing old is replayed: Slack is read from that moment on, a
 ## Safety
 
 - **Allowed orgs only.** Each review session runs Claude Code without permission prompts and reads the PR repository's instruction files. Anyone who can DM you, including external people in Slack Connect, can send a link. So only PRs from `allowed_orgs` open a session on their own; a PR from a `suggest_owners` account waits in the panel until you accept it, and anything else lands in the inbox for you to decide.
+- **A bot running `claude -p --dangerously-skip-permissions "/agentic-reviewer:review <PR>"` must gate the PR
+  itself** (allowed orgs, blocked repositories) before calling it: that session has no prompts and reads the PR
+  repository's instruction files. `listener.py follow` applies the gate on its own.
 - **Only the extracted URL** goes into the review session's prompt, never the Slack message text. The triage does read the message, so it runs with no tools, no settings, no MCP servers and no session history, and it can only answer one of four labels.
 - **The agent never** merges, pushes, edits the author's code, uses `REQUEST_CHANGES`, or dismisses someone else's review. It does not approve while a critical or security finding is open, while a check the PR caused is failing, or on a head commit it has not reviewed.
 - **Credentials stay in the keychain.** The Slack session is read at connect time and never written to disk or logs.
@@ -242,6 +300,15 @@ To try the triage on a message without opening anything:
 
 ```bash
 uv run --script listener/listener.py triage --config reviewer.yaml <slack message link>
+```
+
+## Tests
+
+Local only: no GitHub, Slack, Orca or Claude call is made (fake `gh`, stubbed Orca, a throwaway
+`AGENTIC_REVIEWER_HOME`).
+
+```bash
+uv run --quiet --with websockets --with pyyaml python -m unittest discover -s tests
 ```
 
 ## Limitations

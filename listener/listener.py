@@ -1407,14 +1407,23 @@ def follow_command(links: list[str], slack: str, dry_run: bool) -> int:
             print(f"not followed: {url} is in a blocked repository")
             code = 2
             continue
-        if owner.lower() not in CFG.allowed_orgs and owner.lower() not in CFG.suggest_owners:
-            print(f"not followed: {owner} is not in github.allowed_orgs (or suggest_owners) of {CFG.path.name}")
-            code = 2
-            continue
         try:
-            mode = json.loads((LOOPS / f"{owner}-{repo}-{number}.json").read_text()).get("mode", "review")
+            state = json.loads((LOOPS / f"{owner}-{repo}-{number}.json").read_text())
         except (OSError, ValueError):
-            mode = "review"
+            state = None
+        if owner.lower() not in CFG.allowed_orgs:
+            # A suggest_owners PR opens a session only once you chose to review it (accepted in the panel or run
+            # with /agentic-reviewer:review), which leaves its review state; a link alone is not that choice.
+            if owner.lower() not in CFG.suggest_owners:
+                print(f"not followed: {owner} is not in github.allowed_orgs of {CFG.path.name}")
+                code = 2
+                continue
+            if not isinstance(state, dict) or not state.get("reviewed_sha"):
+                print(f"not followed: {url} is in a suggest_owners account and has not been reviewed yet; accept it "
+                      f"in the panel or run `{REVIEW_SKILL} {url}` first")
+                code = 2
+                continue
+        mode = state.get("mode", "review") if isinstance(state, dict) else "review"
         kind = "deploy_approval" if mode == "deploy" else "review_request"
         if pid := follower_alive(owner, repo, number):
             print(f"already followed: {url} (session pid {pid})")

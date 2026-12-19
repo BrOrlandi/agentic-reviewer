@@ -63,7 +63,9 @@ python3 skills/review/scripts/loop-state.py show <owner> <repo> <number>
 ```
 
 `listener.py follow` reads `reviewer.yaml` for the Orca worktree, the model, the clones folder and the same org gate
-as the listener (`allowed_orgs` or `suggest_owners`, never `blocked_repos`). It does not connect to Slack, does not
+as the listener: `allowed_orgs`, never `blocked_repos`, and a `suggest_owners` PR only once it has been reviewed
+(accepted in the panel or run with `/agentic-reviewer:review`), so a link a bot relays never opens a session on a PR
+you did not choose. It does not connect to Slack, does not
 look for other PRs and does not write the listener's state; its terminal is titled `Follow <repo>#<n>`, so a
 listener restart does not take it over. `review` and `follow` never start the listener.
 

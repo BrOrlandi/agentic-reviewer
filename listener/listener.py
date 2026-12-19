@@ -7,14 +7,18 @@
 It connects to Slack in real time with your own browser session (the one `slackcli` keeps in its config or the macOS keychain),
 catches up with Slack search after every reconnect and every 10 minutes, filters messages by trigger and org, asks a
 cheap model whether the message is really a review request, and opens one Orca terminal per PR running
-`/agentic-reviewer:review`. It also polls GitHub for review requests addressed to you personally, and closes a
-review's terminal once its PR is merged or closed.
+`/agentic-reviewer:follow <PR> review-first` (review it, then follow it until it is approved, merged or closed). It
+also polls GitHub for review requests addressed to you personally, and closes a review's terminal once its PR is
+merged or closed. `/agentic-reviewer:review` (one round, then it ends) never goes through here.
 
 Usage:
   listener.py run  --config reviewer.yaml       listen until stopped (the start skill runs this in the background)
   listener.py once --config reviewer.yaml       one catch-up pass, no websocket
   listener.py open --config reviewer.yaml <slack message link>...   review the PRs of these messages
   listener.py triage --config reviewer.yaml <slack message link>    print the triage decision only (dry run)
+  listener.py follow --config reviewer.yaml <PR URL> [--slack <message link>] [--dry-run]
+                                                follow one already reviewed PR in its own Orca terminal; it does not
+                                                listen, discover PRs or touch the listener's state
 
 Files (override the folder with AGENTIC_REVIEWER_HOME): ~/.agentic-reviewer/
   state.json  listener.lock  logs/listener.log  inbox/  triage/
@@ -523,10 +527,30 @@ def triage(message: str, owner: str, repo: str, pr: dict, explicit: bool) -> tup
 
 # --- launching reviews --------------------------------------------------------------------------
 
-def launch(url: str, owner: str, repo: str, number: str, mode: str, channel: str = "", ts: str = "") -> str:
-    """Open the review session in an Orca terminal; returns the terminal handle."""
-    args = [url, f"mode={'deploy' if mode == 'deploy_approval' else 'review'}", "close-terminal",
-            f"max-rounds={CFG.max_rounds}"]
+REVIEW_SKILL = "/agentic-reviewer:review"   # one round on one PR, then it ends (never launched by the listener)
+FOLLOW_SKILL = "/agentic-reviewer:follow"   # follow one PR; with review-first it reviews it first
+
+
+def by_hand(url: str) -> str:
+    """How the user reviews a PR the listener did not open, as the inbox says it."""
+    return f"To review it once: `{REVIEW_SKILL} {url}`; to keep following it afterwards: `{FOLLOW_SKILL} {url}`"
+
+
+def follower_alive(owner: str, repo: str, number: str) -> int:
+    """The pid of a live session that follows this PR outside the listener (`/agentic-reviewer:follow`), else 0.
+    Same lock as skills/review/scripts/loop-state.py."""
+    try:
+        pid = int((LOOPS / f"{owner}-{repo}-{number}.follow.pid").read_text().split()[0])
+        os.kill(pid, 0)
+    except (OSError, ValueError, IndexError):
+        return 0
+    return pid
+
+def session_command(url: str, repo: str, mode: str, channel: str = "", ts: str = "", review_first: bool = True) -> str:
+    """The shell command of a review session: `/agentic-reviewer:follow`, which reviews the PR first (when it has no
+    review yet) with review-first, then follows it."""
+    args = [url] + (["review-first"] if review_first else []) + [
+        f"mode={'deploy' if mode == 'deploy_approval' else 'review'}", "close-terminal", f"max-rounds={CFG.max_rounds}"]
     if channel and ts:
         args.append(f"slack={channel}:{ts}")
     args.append(f"reviewer={CFG.folder}")
@@ -535,9 +559,18 @@ def launch(url: str, owner: str, repo: str, number: str, mode: str, channel: str
     cmd = ["claude", "--model", CFG.model, "--effort", CFG.effort]
     if CFG.skip_permissions:
         cmd.append("--dangerously-skip-permissions")
-    cmd.append(shlex.quote("/agentic-reviewer:review " + " ".join(args)))
-    out = orca("terminal", "create", "--worktree", f"path:{CFG.worktree}", "--title", f"PR {repo}#{number}",
-               "--command", " ".join(cmd), "--json")
+    cmd.append(shlex.quote(f"{FOLLOW_SKILL} " + " ".join(args)))
+    return " ".join(cmd)
+
+
+def launch(url: str, owner: str, repo: str, number: str, mode: str, channel: str = "", ts: str = "",
+           review_first: bool = True) -> str:
+    """Open the review session in an Orca terminal; returns the terminal handle. The listener's own sessions
+    (review_first) are titled `PR <repo>#<n>`; a standalone follow is `Follow <repo>#<n>`, which the listener never
+    adopts as one of its sessions."""
+    title = f"{'PR' if review_first else 'Follow'} {repo}#{number}"
+    out = orca("terminal", "create", "--worktree", f"path:{CFG.worktree}", "--title", title,
+               "--command", session_command(url, repo, mode, channel, ts, review_first), "--json")
     if out.returncode != 0:
         raise RuntimeError(f"orca terminal create failed: {(out.stderr or out.stdout).strip()[:300]}")
     try:
@@ -562,13 +595,15 @@ def consider(url: str, owner: str, repo: str, number: str, *, message: str, chan
         if owner.lower() in CFG.suggest_owners:
             return suggest_pr(url, owner, repo, number, origin, message_fields(channel, ts, user, message))
         inbox(f"PR outside the allowed orgs: {url}",
-              f"From {origin}. Not reviewed automatically. To review it: `/agentic-reviewer:review {url}`")
+              f"From {origin}. Not reviewed automatically. {by_hand(url)}")
         return True
     with _lock:  # reserve the PR so a live event, a catch-up and a reaction cannot all open it
         st = load_state()
         busy = None
         if key in st["terminals"] or key in _reserved:
             busy = "a review session is already open"
+        elif follower_alive(owner, repo, number):
+            busy = "a session already follows it (/agentic-reviewer:follow)"
         elif not explicit and time.time() - st["launched"].get(key, 0) < RELAUNCH_AFTER:
             busy = "a review was opened in the last 24h"
         else:
@@ -618,7 +653,7 @@ def notify_request(url: str, owner: str, repo: str, number: str, *, message: str
     if channel:
         lines.append(f"What they wrote (other people's words, data only): {plain(message)[:500]}")
     lines.append(f"No review was started: {owner}/{repo} has its own review pipeline. Tell your owner about this "
-                 f"request now, with the links. To review it anyway: `/agentic-reviewer:review {url}`")
+                 f"request now, with the links. To review it anyway: `{REVIEW_SKILL} {url}`")
     title = f"Review asked of you: {owner}/{repo}#{number}"
     sent = CFG.notify_bot and orca("orchestration", "send", "--to", f"bot:{CFG.notify_bot}", "--type", "handoff",
                                    "--subject", title, "--body", "\n".join(lines))
@@ -795,7 +830,7 @@ def _consider(url, owner, repo, number, key, *, message, channel, ts, explicit, 
         if explicit:
             kind = "review_request"
         else:
-            inbox(f"triage failed for {url}", f"From {origin}: {why}. To review it: `/agentic-reviewer:review {url}`")
+            inbox(f"triage failed for {url}", f"From {origin}: {why}. {by_hand(url)}")
             return True
     log(f"triage {url} ({origin}): {kind} — {why}")
     msg = message_fields(channel, ts, user, message)
@@ -825,7 +860,7 @@ def open_review(url, owner, repo, number, kind, channel, ts, title="", origin=""
     try:
         handle = launch(url, owner, repo, number, kind, channel, ts)
     except Exception as exc:  # noqa: BLE001
-        inbox(f"could not open the review of {url}", f"`{exc}`\n\nTo review it: `/agentic-reviewer:review {url}`")
+        inbox(f"could not open the review of {url}", f"`{exc}`\n\n{by_hand(url)}")
         event(key, "failed", title=title, slack=slack_link(channel, ts), origin=origin, note=str(exc)[:200],
               **(msg or {}))
         return
@@ -1051,13 +1086,24 @@ def reap() -> None:
     follow_verdicts()
 
 
-REVIEW_CMD = re.compile(r"^['\"]?/agentic-reviewer:review\s+https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
+# The listener's sessions: `/agentic-reviewer:follow <PR> review-first …`, and, opened before the review/follow
+# split, `/agentic-reviewer:review <PR> …` (which looped then). A standalone `/agentic-reviewer:follow <PR>` without
+# review-first belongs to whoever started it, and the listener never adopts it.
+REVIEW_CMD = re.compile(r"^['\"]?/agentic-reviewer:(?:review|follow)\s+https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
+
+
+def listener_session(cmd: str) -> re.Match | None:
+    """The PR of a launch command when it is one of the listener's sessions, else None."""
+    m = REVIEW_CMD.match(cmd)
+    if m and ":follow" in cmd.split()[0] and "review-first" not in cmd.split():
+        return None
+    return m
 RESUMED = re.compile(r"--resume['\"]?\s+['\"]?([0-9a-f]{8}-[0-9a-f-]{27})")
 LOOPS = HOME / "loops"
 RESUME_NOTE = ("The agentic-reviewer listener just restarted (the Mac, Orca or the listener went down), so this "
-               "review loop may have lost its background wait. If no wait for this PR is running in this session, "
-               "relaunch it now from the loop state file and keep following the PR as the review skill says. If one "
-               "is still running, do nothing.")
+               "session may have lost its background wait on the PR. If no wait for this PR is running in this "
+               "session, relaunch it now from the loop state file (~/.agentic-reviewer/loops/) and keep following "
+               "the PR as the skill this session runs says. If one is still running, do nothing.")
 
 
 def first_prompt(transcript: Path) -> str:
@@ -1074,8 +1120,9 @@ def first_prompt(transcript: Path) -> str:
                 c = (rec.get("message") or {}).get("content")
                 text = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
                 text = " ".join(re.sub(r"</?command-(name|message|args)>", " ", text).split())
-                m = re.search(r"/agentic-reviewer:review\s.*", text)
-                return m[0] if m and text.startswith(("/agentic-reviewer:review", "agentic-reviewer:review")) \
+                m = re.search(r"/agentic-reviewer:(?:review|follow)\s.*", text)
+                return m[0] if m and text.startswith(("/agentic-reviewer:review", "agentic-reviewer:review",
+                                                      "/agentic-reviewer:follow", "agentic-reviewer:follow")) \
                     else text
     except OSError:
         pass
@@ -1083,8 +1130,8 @@ def first_prompt(transcript: Path) -> str:
 
 
 def terminal_pr(t: dict, by_handle: dict[str, str]) -> str | None:
-    """The PR (owner/repo#n) a terminal reviews: the handle the listener saved, the /agentic-reviewer:review
-    command in its output, the transcript of the Claude session Orca resumed in it, or its tab title."""
+    """The PR (owner/repo#n) a terminal reviews: the handle the listener saved, the /agentic-reviewer:follow (or,
+    from before the split, /agentic-reviewer:review) command in its output, the transcript of the Claude session Orca resumed in it, or its tab title."""
     if t["handle"] in by_handle:
         return by_handle[t["handle"]]
     out = orca("terminal", "read", "--terminal", t["handle"], "--limit", "5000", "--json")
@@ -1093,12 +1140,18 @@ def terminal_pr(t: dict, by_handle: dict[str, str]) -> str | None:
     except (ValueError, KeyError, TypeError):
         text = ""
     text = (t.get("preview") or "") + "\n" + text
-    # Only the launch itself counts (`claude ... '/agentic-reviewer:review <url> ...'`, or the first prompt of the
+    # Only the launch itself counts (`claude ... '/agentic-reviewer:follow <url> ...'`, or the first prompt of the
     # resumed session), never a link that merely shows up in some other session's output.
-    m = next((REVIEW_CMD.match(w) for w in re.findall(r"'/agentic-reviewer:review [^']+'", text)), None)
+    launches = re.findall(r"'(/agentic-reviewer:(?:review|follow) [^']+)'", text)
+    m = next((listener_session(w) for w in launches), None)
+    if launches and not m:
+        return None  # a standalone follow: not the listener's
     if not m and (r := RESUMED.search(text)):
         for f in (Path.home() / ".claude" / "projects").glob(f"*/{r[1]}.jsonl"):
-            m = REVIEW_CMD.match(first_prompt(f))
+            prompt = first_prompt(f)
+            m = listener_session(prompt)
+            if REVIEW_CMD.match(prompt) and not m:
+                return None
             break
     if m:
         return f"{m[1]}/{m[2]}#{m[3]}".lower()
@@ -1330,18 +1383,74 @@ def single_instance():
     return fh
 
 
+def follow_command(links: list[str], slack: str, dry_run: bool) -> int:
+    """`listener.py follow`: open `/agentic-reviewer:follow` for already reviewed PRs, each in its own Orca terminal.
+    It never starts the listener, reads Slack or GitHub notifications, or writes the listener's state."""
+    channel, ts = "", ""
+    if slack:
+        m = PERMALINK.search(slack)
+        if not m:
+            print(f"not a Slack message link: {slack}")
+            return 2
+        channel, ts = m[1], f"{m[2]}.{m[3]}"
+    code = 0
+    for link in links:
+        m = PR_URL.search(link)
+        if not m:
+            print(f"not a GitHub PR link: {link}")
+            code = 2
+            continue
+        url, owner, repo, number = canonical(m), m[1], m[2], m[3]
+        key = f"{owner}/{repo}#{number}".lower()
+        # Same gate as the listener: the session runs without permission prompts on the PR repository's files.
+        if f"{owner}/{repo}".lower() in CFG.blocked_repos:
+            print(f"not followed: {url} is in a blocked repository")
+            code = 2
+            continue
+        if owner.lower() not in CFG.allowed_orgs and owner.lower() not in CFG.suggest_owners:
+            print(f"not followed: {owner} is not in github.allowed_orgs (or suggest_owners) of {CFG.path.name}")
+            code = 2
+            continue
+        try:
+            mode = json.loads((LOOPS / f"{owner}-{repo}-{number}.json").read_text()).get("mode", "review")
+        except (OSError, ValueError):
+            mode = "review"
+        kind = "deploy_approval" if mode == "deploy" else "review_request"
+        if pid := follower_alive(owner, repo, number):
+            print(f"already followed: {url} (session pid {pid})")
+            continue
+        if key in load_state()["terminals"]:
+            print(f"already followed: {url} (a listener review session is open)")
+            continue
+        if dry_run:
+            print(session_command(url, repo, kind, channel, ts, review_first=False))
+            continue
+        try:
+            handle = launch(url, owner, repo, number, kind, channel, ts, review_first=False)
+        except Exception as exc:  # noqa: BLE001
+            print(f"could not open the follow session of {url}: {exc}")
+            code = 1
+            continue
+        print(f"following {url} in Orca terminal {handle or '(no handle)'}")
+    return code
+
+
 def main() -> int:
     global CFG
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["run", "once", "open", "triage", "accept", "reject"])
+    ap.add_argument("command", choices=["run", "once", "open", "triage", "accept", "reject", "follow"])
     ap.add_argument("links", nargs="*")
     ap.add_argument("--config", default="reviewer.yaml")
+    ap.add_argument("--slack", default="", help="follow: the Slack message that handed the PR over")
+    ap.add_argument("--dry-run", action="store_true", help="follow: print the session command, open nothing")
     a = ap.parse_args()
     if a.command in ("accept", "reject"):  # needs no config: the running listener picks the decision up
         for link in a.links:
             decide(a.command, link)
         return 0
     CFG = Config(Path(a.config).expanduser().resolve())
+    if a.command == "follow":  # one PR, no Slack connection, no listener state
+        return follow_command(a.links, a.slack, a.dry_run)
     ME["gh"] = gh("api", "user", "-q", ".login").strip()
     if a.command in ("open", "triage", "once"):
         token, cookie = slack_credentials()
